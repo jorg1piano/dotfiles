@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Browse folders matching a name pattern under a folder and delete them with dd.
+# Written for the bash 3.2 that ships with macOS.
+set -uo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: delete-explorer [--by-size] SEARCH_FOLDER [PATTERN...]
+
+List folders matching PATTERN with their size, and delete them with dd.
+Without a PATTERN, every folder directly inside SEARCH_FOLDER is listed.
+
+  PATTERN with a slash, like '~/github/fix-*', matches only at that level.
+  A bare name, like 'build-*', is searched for at any depth under
+  SEARCH_FOLDER, skipping .git and node_modules. Matched folders are not
+  searched further.
+  Folders your shell already expanded a glob into are listed as they are.
+
+  --by-size   largest first, re-sorted as sizes come in
+
+Keys:
+  j / down, k / up   move
+  g / G              first / last
+  dd                 delete the selected folder (no undo)
+  q / esc            quit
+
+Examples:
+  delete-explorer ~/github 'node_modules' 'build-*'
+  delete-explorer --by-size ~/github
+EOF
+}
+
+by_size=false
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --by-size) by_size=true ;;
+        -*) usage >&2; exit 2 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+[[ ${#args[@]} -ge 1 ]] || { usage >&2; exit 2; }
+root=${args[0]}
+set -- ${args[@]+"${args[@]:1}"}
+[[ $root != / ]] && root=${root%/}
+[[ -d $root ]] || { echo "Not a folder: $root" >&2; exit 2; }
+
+# Folders (or a glob the shell already expanded) are listed as they are, a
+# path glob only matches at its own level, and a bare name is searched for
+# at any depth.
+direct=()
+name_args=()
+if [[ $# -eq 0 ]]; then
+    for dir in "$root"/*/; do
+        [[ -d $dir ]] && direct+=("${dir%/}")
+    done
+fi
+for pattern in "$@"; do
+    pattern=${pattern%/}
+    if [[ -d $pattern ]]; then
+        direct+=("$pattern")
+    elif [[ $pattern == */* ]]; then
+        [[ $pattern == "~/"* ]] && pattern=$HOME/${pattern#"~/"}
+        IFS=
+        for match in $pattern; do
+            [[ -d $match ]] && direct+=("$match")
+        done
+        unset IFS
+    else
+        name_args+=(-o -name "$pattern")
+    fi
+done
+
+list_matches() {
+    [[ ${#direct[@]} -gt 0 ]] && printf '%s\n' "${direct[@]}"
+    if [[ ${#name_args[@]} -gt 0 ]]; then
+        echo "Searching $root ..." >&2
+        # Matches print before node_modules is pruned, so asking for
+        # node_modules still works.
+        find -H "$root" -mindepth 1 -type d \( "${name_args[@]:1}" \) -print -prune \
+            -o \( -name .git -o -name node_modules \) -prune 2>/dev/null
+    fi
+    return 0
+}
+
+paths=()
+while IFS= read -r path; do
+    paths+=("$path")
+done < <(list_matches | sort -u)
+
+if [[ ${#paths[@]} -eq 0 ]]; then
+    echo "No matching folders under $root"
+    exit 0
+fi
+
+# Measure in the background so the list shows up right away.
+sizes=()
+for path in "${paths[@]}"; do
+    sizes+=("")
+done
+size_file=$(mktemp -t delete-explorer)
+for path in "${paths[@]}"; do
+    du -sk "$path" 2>/dev/null
+done > "$size_file" &
+size_pid=$!
+measuring=true
+
+# Only reads the lines added since the last call.
+sizes_loaded=0
+load_sizes() {
+    local kb path i
+    while IFS=$'\t' read -r kb path; do
+        sizes_loaded=$((sizes_loaded + 1))
+        for ((i = 0; i < ${#paths[@]}; i++)); do
+            [[ ${paths[i]} == "$path" ]] && sizes[i]=$kb && break
+        done
+    done < <(tail -n +$((sizes_loaded + 1)) "$size_file")
+}
+
+human() {
+    awk -v k="$1" 'BEGIN {
+        if (k >= 1048576) printf "%.1fG", k / 1048576
+        else if (k >= 1024) printf "%.1fM", k / 1024
+        else printf "%dK", k
+    }'
+}
+
+# Largest first, unmeasured last, keeping the cursor on the same folder.
+sort_by_size() {
+    local selected=${paths[cursor]} kb path i=0
+    while IFS=$'\t' read -r kb path; do
+        [[ $kb == -1 ]] && kb=
+        paths[i]=$path
+        sizes[i]=$kb
+        [[ $path == "$selected" ]] && cursor=$i
+        i=$((i + 1))
+    done < <(for ((i = 0; i < ${#paths[@]}; i++)); do
+        printf '%s\t%s\n' "${sizes[i]:--1}" "${paths[i]}"
+    done | sort -t $'\t' -k1,1nr -k2)
+}
+
+cursor=0
+top=0
+freed_kb=0
+status="dd deletes, q quits"
+
+restore() {
+    kill "$size_pid" 2>/dev/null
+    rm -f "$size_file"
+    tput cnorm
+    tput rmcup
+    stty echo
+}
+trap restore EXIT
+trap 'exit 130' INT TERM
+tput smcup
+tput civis
+stty -echo
+
+render() {
+    local rows cols height i end line size note=
+    rows=$(tput lines)
+    cols=$(tput cols)
+    height=$((rows - 3))
+    [[ $height -lt 1 ]] && height=1
+    if [[ $cursor -lt $top ]]; then
+        top=$cursor
+    elif [[ $cursor -ge $((top + height)) ]]; then
+        top=$((cursor - height + 1))
+    fi
+
+    $measuring && note=", measuring ..."
+    tput cup 0 0
+    printf '\e[1m%s\e[0m  %d folders, freed %s%s\e[K\n' \
+        "$root" "${#paths[@]}" "$(human "$freed_kb")" "$note"
+    end=$((top + height))
+    for ((i = top; i < end; i++)); do
+        if [[ $i -lt ${#paths[@]} ]]; then
+            size=...
+            [[ -n ${sizes[i]} ]] && size=$(human "${sizes[i]}")
+            line=$(printf '%8s  %s' "$size" "${paths[i]#"$root"/}")
+            line=${line:0:cols}
+            if [[ $i -eq $cursor ]]; then
+                printf '\e[7m%s\e[K\e[0m\n' "$line"
+            else
+                printf '%s\e[K\n' "$line"
+            fi
+        else
+            printf '\e[K\n'
+        fi
+    done
+    printf '\e[K\n%s\e[K' "${status:0:cols}"
+}
+
+delete_selected() {
+    local path=${paths[cursor]} kb=${sizes[cursor]}
+    status="Deleting $path ..."
+    render
+    if rm -rf "$path" 2>/dev/null; then
+        if [[ -n $kb ]]; then
+            freed_kb=$((freed_kb + kb))
+            status="Deleted $path ($(human "$kb"))"
+        else
+            status="Deleted $path (size not measured yet)"
+        fi
+    else
+        status="Could not delete all of $path"
+        # Keep it listed if part of it is still there.
+        [[ -e $path ]] && return
+    fi
+    paths=("${paths[@]:0:cursor}" "${paths[@]:cursor+1}")
+    sizes=("${sizes[@]:0:cursor}" "${sizes[@]:cursor+1}")
+    [[ $cursor -ge ${#paths[@]} && $cursor -gt 0 ]] && cursor=$((cursor - 1))
+}
+
+pending_d=false
+while [[ ${#paths[@]} -gt 0 ]]; do
+    if $measuring; then
+        kill -0 "$size_pid" 2>/dev/null || measuring=false
+        load_sizes
+        $by_size && sort_by_size
+    fi
+    render
+    # Wake up every second while measuring to show new sizes.
+    if $measuring; then
+        IFS= read -rsn1 -t 1 key
+    else
+        IFS= read -rsn1 key
+    fi
+    # bash 3.2 returns 1 for a timeout, the same as end of input.
+    if [[ $? -ne 0 ]]; then
+        $measuring && continue
+        break
+    fi
+    if [[ $key == $'\e' ]]; then
+        # Arrow keys send ESC [ A/B; a lone ESC times out and quits.
+        IFS= read -rsn2 -t 1 rest || rest=
+        case "$rest" in
+            '[A') key=k ;;
+            '[B') key=j ;;
+            *) break ;;
+        esac
+    fi
+    if [[ $key != d ]]; then
+        pending_d=false
+    fi
+    case "$key" in
+        j) [[ $cursor -lt $((${#paths[@]} - 1)) ]] && cursor=$((cursor + 1)) ;;
+        k) [[ $cursor -gt 0 ]] && cursor=$((cursor - 1)) ;;
+        g) cursor=0 ;;
+        G) cursor=$((${#paths[@]} - 1)) ;;
+        q) break ;;
+        d)
+            if $pending_d; then
+                pending_d=false
+                delete_selected
+            else
+                pending_d=true
+                status="d - press d again to delete"
+            fi
+            ;;
+    esac
+done
+
+restore
+trap - EXIT
+echo "Freed $(human "$freed_kb")"
