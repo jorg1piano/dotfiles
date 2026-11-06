@@ -514,8 +514,115 @@ local annotationTap = hs.eventtap.new({
     return true
 end)
 
+-- While any half recording runs, keystrokes show as a caption at the bottom of the
+-- recorded half (so they're in the video) and go to keys.txt in its folder, each with
+-- its time in the clip. Plain typing groups into one caption until a pause or a
+-- shortcut; shortcuts like ⌘⇧T get their own. Password fields never reach the tap:
+-- macOS secure input blocks event taps while one has focus.
+local keyNames = {
+    ["return"] = "⏎", padenter = "⏎", delete = "⌫", forwarddelete = "⌦", escape = "⎋",
+    tab = "⇥", space = "␣", left = "←", right = "→", up = "↑", down = "↓",
+    home = "↖", ["end"] = "↘", pageup = "⇞", pagedown = "⇟",
+}
+local keyCaption = { text = nil, typing = false, started = 0, last = 0, hideTimer = nil }
+local keyCaptionStyle = {
+    font = { name = ".AppleSystemUIFont", size = 28 },
+    color = { white = 1, alpha = 1 },
+    paragraphStyle = { alignment = "center" },
+}
+
+-- One keystroke as caption text, and whether it's plain typing that can be grouped.
+local function describeKey(event)
+    local flags = event:getFlags()
+    local name = hs.keycodes.map[event:getKeyCode()] or "?"
+    local special = keyNames[name] or (name:match("^f%d+$") and name:upper())
+    local mods = (flags.ctrl and "⌃" or "") .. (flags.alt and "⌥" or "")
+        .. (flags.shift and "⇧" or "") .. (flags.cmd and "⌘" or "")
+    -- ⌥ alone counts as typing: the Norwegian layout types @, $, { and | with it.
+    if not special and not flags.cmd and not flags.ctrl then
+        local chars = event:getCharacters()
+        if chars and chars ~= "" then return chars, true end
+    end
+    if special == "␣" and mods == "" then return " ", true end
+    return mods .. (special or name:upper()), false
+end
+
+local function logKeyCaptionTo(info)
+    local t = math.max(keyCaption.started - info.started, 0)
+    local f = io.open(info.dir .. "/keys.txt", "a")
+    if f then
+        f:write(string.format("%02d:%04.1f  %s\n", math.floor(t / 60), t % 60, keyCaption.text))
+        f:close()
+    end
+    info.keys = info.keys + 1
+end
+
+local function logKeyCaption()
+    if not keyCaption.text then return end
+    for _, info in pairs(recordingInfo) do logKeyCaptionTo(info) end
+end
+
+local function drawKeyCaption()
+    local size = hs.drawing.getTextDrawingSize(keyCaption.text, keyCaptionStyle)
+    local w, h = math.ceil(size.w) + 40, math.ceil(size.h) + 20
+    for _, info in pairs(recordingInfo) do
+        local r = info.frame
+        local frame = { x = r.x + math.max((r.w - w) / 2, 0), y = r.y + r.h - h - 60, w = math.min(w, r.w), h = h }
+        local c = info.keyCanvas
+        if not c then
+            c = hs.canvas.new(frame)
+            c:level(hs.canvas.windowLevels.overlay)
+            c:behavior({ "canJoinAllSpaces", "stationary" })
+            c:clickActivating(false)
+            c:canvasMouseEvents(false, false, false, false)
+            info.keyCanvas = c
+        end
+        c:frame(frame)
+        c:replaceElements(
+            { type = "rectangle", action = "fill", roundedRectRadii = { xRadius = 12, yRadius = 12 },
+              fillColor = { white = 0, alpha = 0.75 } },
+            { type = "text", text = hs.styledtext.new(keyCaption.text, keyCaptionStyle),
+              frame = { x = 20, y = 10, w = frame.w - 40, h = h - 20 } }
+        )
+        c:show()
+    end
+end
+
+local function hideKeyCaptions()
+    logKeyCaption()
+    keyCaption.text = nil
+    for _, info in pairs(recordingInfo) do
+        if info.keyCanvas then info.keyCanvas:hide(0.3) end
+    end
+end
+
+local keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(event)
+    if event:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) ~= 0 then
+        return false
+    end
+    local text, typing = describeKey(event)
+    local now = hs.timer.secondsSinceEpoch()
+    if typing and keyCaption.typing and keyCaption.text and now - keyCaption.last < 1.5 then
+        keyCaption.text = (keyCaption.text .. text):sub(-60)
+    else
+        logKeyCaption()
+        keyCaption.text, keyCaption.typing, keyCaption.started = text, typing, now
+    end
+    keyCaption.last = now
+    drawKeyCaption()
+    if keyCaption.hideTimer then keyCaption.hideTimer:stop() end
+    keyCaption.hideTimer = hs.timer.doAfter(2, hideKeyCaptions)
+    return false
+end)
+
 local function updateAnnotationTap()
-    if next(recordings) then annotationTap:start() else annotationTap:stop() end
+    if next(recordings) then
+        annotationTap:start()
+        keyTap:start()
+    else
+        annotationTap:stop()
+        keyTap:stop()
+    end
 end
 
 local function toggleRecordHalf(index)
@@ -542,16 +649,23 @@ local function toggleRecordHalf(index)
         os.getenv("HOME"), index, os.date("%Y%m%d-%H%M%S"))
     hs.fs.mkdir(dir)
     local path = dir .. "/recording.mov"
-    recordingInfo[index] = { rect = rect, dir = dir, clicks = 0 }
+    recordingInfo[index] = {
+        rect = rect, dir = dir, clicks = 0, keys = 0,
+        frame = { x = x, y = f.y, w = halfW, h = f.h }, started = hs.timer.secondsSinceEpoch(),
+    }
 
     recordings[index] = hs.task.new("/usr/sbin/screencapture", function(exitCode)
-        local clicks = recordingInfo[index].clicks
+        local info = recordingInfo[index]
+        local clicks = info.clicks
+        if keyCaption.text then logKeyCaptionTo(info) end
+        if info.keyCanvas then info.keyCanvas:delete() end
         recordings[index], recordingInfo[index] = nil, nil
+        if not next(recordingInfo) then keyCaption.text = nil end
         updateAnnotationTap()
         if exitCode == 0 then
             hs.pasteboard.setContents(path)
-            hs.alert.show(string.format("Half %d recording saved with %d click shots (path copied)",
-                index, clicks))
+            hs.alert.show(string.format("Half %d recording saved with %d click shots and %d key entries (path copied)",
+                index, clicks, info.keys))
         else
             hs.alert.show("Recording failed (" .. exitCode .. ")")
         end
