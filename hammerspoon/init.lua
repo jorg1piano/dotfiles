@@ -965,6 +965,7 @@ end)
 -- To add an app, add a line: { mods, key, name, url }. The name keys its saved state.
 local webApps = {
     { hyperShift, "t", "tasks", "https://tasks.hex.smartdok.dev/" },
+    { hyperShift, "c", "calendar", "https://calendar.google.com/calendar/u/0/r" },
 }
 
 local webAppState = {} -- name -> { watcher, poll }, file-level so neither is garbage-collected
