@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Find git checkouts whose code is merged and that have nothing uncommitted,
+# then pick which ones to delete in delete-explorer.
+# Written for the bash 3.2 that ships with macOS.
+set -uo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: delete-merged-code [--by-size] [--delete] SEARCH_FOLDER [FOLDER_OR_GLOB...]
+
+Check git checkouts (worktrees or clones) and list the ones that are safe to
+delete. Without FOLDER_OR_GLOB, every folder directly inside SEARCH_FOLDER is
+checked.
+
+A checkout is safe when:
+  - git status is empty, untracked files included (ignored files are fine)
+  - no merge, rebase or cherry-pick is in progress
+  - HEAD is on the remote's default branch, or a merged pull request
+    contains it (squash merges count)
+For a clone, also no stash and every local branch merged. A checkout that
+other worktrees belong to is never offered.
+
+The safe ones open in delete-explorer, so you pick what to delete with dd.
+With --delete, all of them are deleted right away without asking.
+Deleted worktrees are pruned from their repo afterwards; their branches stay.
+
+Examples:
+  delete-merged-code ~/github ~/github/ragnarok-*
+  delete-merged-code --delete ~/github ~/github/ragnarok-*
+EOF
+}
+
+# One checkout, run in parallel: prints "safe|skip<TAB>path<TAB>reason".
+check_one() {
+    local cache=$1 dir=$2 common top base prs reason status branch oid
+    result() { printf '%s\t%s\t%s\n' "$1" "$dir" "$2"; }
+
+    common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
+        { result skip "not a git checkout"; return; }
+    top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)
+    [[ $top -ef $dir ]] || { result skip "inside $top, not its top folder"; return; }
+    base=$(cat "$cache/$(key "$common").base")
+    prs=$cache/$(key "$common").prs
+
+    # Prints why it counts as merged, or what is left when it doesn't.
+    is_merged() {
+        local branch=$1 oid=$2 n pr_branch pr_oid left=
+        if git -C "$dir" merge-base --is-ancestor "$oid" "$base" 2>/dev/null; then
+            echo "nothing beyond $base"
+            return 0
+        fi
+        while IFS=$'\t' read -r n pr_branch pr_oid; do
+            if [[ $pr_oid == "$oid" ]]; then
+                echo "merged in #$n"
+                return 0
+            fi
+            # An older commit of the merged pull request's branch.
+            if [[ -n $branch && $pr_branch == "$branch" ]] &&
+                git -C "$dir" cat-file -e "$pr_oid^{commit}" 2>/dev/null &&
+                git -C "$dir" merge-base --is-ancestor "$oid" "$pr_oid"; then
+                echo "merged in #$n"
+                return 0
+            fi
+            if [[ -z $left && -n $branch && $pr_branch == "$branch" ]] &&
+                git -C "$dir" merge-base --is-ancestor "$pr_oid" "$oid" 2>/dev/null; then
+                left="$(git -C "$dir" rev-list --count "$pr_oid..$oid") commits after merged #$n"
+            fi
+        done < "$prs"
+        echo "${left:-not merged}"
+        return 1
+    }
+
+    status=$(git -C "$dir" status --porcelain 2>/dev/null) ||
+        { result skip "git status failed"; return; }
+    if [[ -n $status ]]; then
+        local untracked changed
+        untracked=$(grep -c '^??' <<< "$status")
+        changed=$(grep -vc '^??' <<< "$status")
+        reason=
+        [[ $changed -gt 0 ]] && reason="$changed changed"
+        [[ $untracked -gt 0 ]] && reason="${reason:+$reason, }$untracked untracked"
+        result skip "$reason"
+        return
+    fi
+    local op
+    for op in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
+        if [[ -e $(git -C "$dir" rev-parse --path-format=absolute --git-path "$op") ]]; then
+            result skip "$op in progress"
+            return
+        fi
+    done
+
+    if [[ $(git -C "$dir" rev-parse --path-format=absolute --git-dir) == "$common" ]]; then
+        # The main checkout: it owns the branches and stashes, so they go with it.
+        if [[ $(git -C "$dir" worktree list --porcelain | grep -c '^worktree ') -gt 1 ]]; then
+            result skip "other worktrees belong to it"
+            return
+        fi
+        if [[ -n $(git -C "$dir" stash list) ]]; then
+            result skip "has stashed changes"
+            return
+        fi
+        while read -r branch oid; do
+            if ! reason=$(is_merged "$branch" "$oid"); then
+                result skip "branch $branch: $reason"
+                return
+            fi
+        done < <(git -C "$dir" for-each-ref --format='%(refname:short) %(objectname)' refs/heads)
+    fi
+
+    branch=$(git -C "$dir" branch --show-current)
+    oid=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || { result safe "no commits"; return; }
+    if reason=$(is_merged "$branch" "$oid"); then
+        result safe "$reason"
+    else
+        result skip "${branch:-detached HEAD}: $reason"
+    fi
+}
+
+key() {
+    printf '%s' "$1" | shasum | cut -c1-12
+}
+
+if [[ ${1:-} == --check-one ]]; then
+    check_one "$2" "$3"
+    exit 0
+fi
+
+by_size=()
+delete=false
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --by-size) by_size=(--by-size) ;;
+        --delete) delete=true ;;
+        -*) usage >&2; exit 2 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+[[ ${#args[@]} -ge 1 ]] || { usage >&2; exit 2; }
+root=${args[0]}
+[[ $root != / ]] && root=${root%/}
+[[ -d $root ]] || { echo "Not a folder: $root" >&2; exit 2; }
+
+dirs=()
+if [[ ${#args[@]} -eq 1 ]]; then
+    for dir in "$root"/*/; do
+        [[ -d $dir ]] && dirs+=("${dir%/}")
+    done
+else
+    for pattern in "${args[@]:1}"; do
+        pattern=${pattern%/}
+        [[ $pattern == "~/"* ]] && pattern=$HOME/${pattern#"~/"}
+        IFS=
+        for match in $pattern; do
+            [[ -d $match ]] && dirs+=("${match%/}")
+        done
+        unset IFS
+    done
+fi
+[[ ${#dirs[@]} -gt 0 ]] || { echo "No folders to check"; exit 0; }
+
+cache=$(mktemp -d -t delete-merged-code)
+trap 'rm -rf "$cache"' EXIT
+
+# Fetch each repo once and list its merged pull requests.
+repos=$(for dir in "${dirs[@]}"; do
+    git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
+done | sort -u)
+while IFS= read -r common; do
+    [[ -n $common ]] || continue
+    k=$(key "$common")
+    echo "Fetching $common ..."
+    git --git-dir="$common" fetch --quiet origin 2>/dev/null ||
+        echo "  could not fetch, using what is already fetched"
+    base=$(git --git-dir="$common" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)
+    if [[ -z $base ]]; then
+        for candidate in origin/main origin/master; do
+            git --git-dir="$common" rev-parse -q --verify "$candidate" > /dev/null &&
+                { base=$candidate; break; }
+        done
+    fi
+    # No default branch to compare with: nothing counts as merged through it.
+    echo "$base" > "$cache/$k.base"
+    worktree=$(git --git-dir="$common" worktree list --porcelain | sed -n '1s/^worktree //p')
+    if ! (cd "$worktree" 2>/dev/null && gh pr list --state merged --limit 5000 \
+        --json number,headRefName,headRefOid \
+        --jq '.[] | [.number, .headRefName, .headRefOid] | @tsv') > "$cache/$k.prs" 2>/dev/null; then
+        echo "  could not list pull requests with gh, only checking $base"
+        : > "$cache/$k.prs"
+    fi
+done <<< "$repos"
+
+echo "Checking ${#dirs[@]} folders ..."
+results=$(printf '%s\0' "${dirs[@]}" |
+    xargs -0 -n 1 -P 8 "$0" --check-one "$cache" | sort -t $'\t' -k2)
+
+safe=()
+while IFS=$'\t' read -r verdict dir reason; do
+    if [[ $verdict == safe ]]; then
+        safe+=("$dir")
+        printf '\e[32m%-5s\e[0m %-55s %s\n' safe "${dir#"$root"/}" "$reason"
+    else
+        printf '\e[2m%-5s %-55s %s\e[0m\n' skip "${dir#"$root"/}" "$reason"
+    fi
+done <<< "$results"
+
+echo
+if [[ ${#safe[@]} -eq 0 ]]; then
+    echo "Nothing is safe to delete."
+    exit 0
+fi
+if $delete; then
+    for dir in "${safe[@]}"; do
+        if rm -rf "$dir" 2>/dev/null; then
+            echo "Deleted ${dir#"$root"/}"
+        else
+            echo "Could not delete all of ${dir#"$root"/}" >&2
+        fi
+    done
+else
+    printf 'Open the %d safe folders in delete-explorer? [Y/n] ' "${#safe[@]}"
+    read -r answer
+    [[ $answer == [nN]* ]] && exit 0
+
+    "$(dirname "$0")/delete-explorer" ${by_size[@]+"${by_size[@]}"} "$root" "${safe[@]}"
+fi
+
+# rm -rf leaves the worktree registered in its repo until pruned.
+while IFS= read -r common; do
+    [[ -n $common ]] && git --git-dir="$common" worktree prune
+done <<< "$repos"
