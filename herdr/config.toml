@@ -61,6 +61,17 @@ command = "$HOME/dotfiles/herdr/scripts/sdf-worktree-open.sh mount"
 width = "80%"
 height = "70%"
 
+# prefix+b (branch): fuzzy-pick a local or origin branch of the active pane's repo
+# and focus its worktree space, mounting it with `sdf worktree mount` and opening
+# it nested under the repo's main space when it has none yet.
+[[keys.command]]
+key = "prefix+b"
+type = "popup"
+description = "Pick a branch of the current repo and open its worktree space under the repo."
+command = "$HOME/dotfiles/herdr/scripts/herdr-branch-space.py"
+width = "85%"
+height = "70%"
+
 # prefix+g (goto) for folders: fuzzy-pick anything under ~/github and focus its
 # space, opening one if it is not already up.
 [[keys.command]]
