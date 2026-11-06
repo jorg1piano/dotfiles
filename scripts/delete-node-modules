@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Delete node_modules folders from Node projects under a folder.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: delete-node-modules [--delete] [SEARCH_FOLDER]
+
+Search the folder (default: current directory) for Node projects, meaning any
+package.json outside node_modules, and list the node_modules folder next to
+each one with its size. Workspace packages in monorepos are found too.
+
+Folders holding files tracked by git are skipped.
+Nothing is removed unless --delete is given. Every folder comes back with
+`npm install` (or the project's package manager).
+
+Examples:
+  delete-node-modules ~/github
+  delete-node-modules --delete ~/github
+EOF
+}
+
+delete=false
+root=.
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --delete) delete=true ;;
+        -*) usage >&2; exit 2 ;;
+        *) root=$arg ;;
+    esac
+done
+[[ -d $root ]] || { echo "Not a folder: $root" >&2; exit 2; }
+
+# Never walk into node_modules: the package.json files in there belong to
+# dependencies, and their node_modules go away with the parent anyway.
+# find exits non-zero on any unreadable folder, which pipefail would turn
+# into a silent exit, so its status is ignored. -H follows a symlinked root.
+projects=$( { find -H "$root" \( -name .git -o -name node_modules \) -prune \
+    -o -name package.json -type f -print 2>/dev/null || true; } |
+    while IFS= read -r manifest; do
+        project=$(dirname "$manifest")
+        if [[ -d $project/node_modules && ! -L $project/node_modules ]]; then
+            echo "$project"
+        fi
+    done | sort -u)
+
+if [[ -z $projects ]]; then
+    echo "No node_modules folders found under $root"
+    exit 0
+fi
+
+total_kb=0
+while IFS= read -r project; do
+    path=$project/node_modules
+    if [[ -n $(git -C "$project" ls-files -- node_modules 2>/dev/null | head -1) ]]; then
+        printf '%8s  %s (has files tracked by git)\n' skipped "$path"
+        continue
+    fi
+    # du still prints a size when it can't read some subfolders.
+    kb=$(du -sk "$path" 2>/dev/null | cut -f1) || true
+    kb=${kb:-0}
+    printf '%8s  %s\n' "$(awk -v k="$kb" 'BEGIN { printf "%.1fM", k / 1024 }')" "$path"
+    if $delete && ! rm -rf "$path" 2>/dev/null; then
+        printf '%8s  %s (could not delete all of it)\n' failed "$path" >&2
+        continue
+    fi
+    total_kb=$((total_kb + kb))
+done <<< "$projects"
+
+total=$(awk -v k="$total_kb" 'BEGIN { printf "%.1f GiB", k / 1048576 }')
+if $delete; then
+    echo "Deleted $total"
+else
+    echo "Would delete $total. Run again with --delete to remove it."
+fi
