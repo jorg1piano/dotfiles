@@ -843,4 +843,135 @@ hs.hotkey.bind(hyperShift, "y", function()
     })
 end)
 
+-- Web apps in their own Chrome app windows, one hotkey each. A press focuses the app's
+-- window when one is open (also one Hammerspoon didn't open, found by URL), otherwise
+-- opens a new one where the last one was, monitor included. Each app's window id and
+-- frame live in hs.settings, so they survive a Hammerspoon reload or restart.
+--
+-- To add an app, add a line: { mods, key, name, url }. The name keys its saved state.
+local webApps = {
+    { hyperShift, "t", "tasks", "https://tasks.hex.smartdok.dev/" },
+}
+
+local webAppState = {} -- name -> { watcher, poll }, file-level so neither is garbage-collected
+
+local function settingsKey(app, field)
+    return "webapp." .. app.name .. "." .. field
+end
+
+local function trackedWindow(app)
+    local id = hs.settings.get(settingsKey(app, "windowId"))
+    return id and hs.window.get(id) or nil
+end
+
+-- Save the frame on every move or resize of the app's window. A per-window watcher, so
+-- no other window's events reach Hammerspoon.
+local function trackWindow(app, win)
+    local state = webAppState[app.name]
+    hs.settings.set(settingsKey(app, "windowId"), win:id())
+    if state.watcher then state.watcher:stop() end
+    state.watcher = win:newWatcher(function(w)
+        local f = w:frame()
+        hs.settings.set(settingsKey(app, "frame"), { x = f.x, y = f.y, w = f.w, h = f.h })
+    end)
+    state.watcher:start({ hs.uielement.watcher.windowMoved, hs.uielement.watcher.windowResized })
+end
+
+-- The saved frame, unless it no longer overlaps any screen (a monitor unplugged).
+local function savedFrame(app)
+    local saved = hs.settings.get(settingsKey(app, "frame"))
+    if not saved then return nil end
+    local rect = hs.geometry.rect(saved.x, saved.y, saved.w, saved.h)
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local overlap = screen:frame():intersect(rect)
+        if overlap.w > 0 and overlap.h > 0 then return rect end
+    end
+    return nil
+end
+
+-- A window Hammerspoon didn't open (or lost track of): ask Chrome which windows show
+-- the app's URL, then match one to its Hammerspoon window by bounds. Skipped when
+-- Chrome isn't running, since `tell application` would launch it.
+local function findOpenWindow(app)
+    local chrome = hs.application.get("Google Chrome")
+    if not chrome then return nil end
+    local prefix = app.url:gsub("/$", "")
+    local ok, bounds = hs.osascript.applescript([[
+        tell application "Google Chrome"
+            set found to {}
+            repeat with w in windows
+                if URL of active tab of w starts with "]] .. prefix .. [[" then
+                    set end of found to bounds of w
+                end if
+            end repeat
+            return found
+        end tell]])
+    if not ok or type(bounds) ~= "table" then return nil end
+    local function near(a, b) return math.abs(a - b) <= 4 end
+    for _, b in ipairs(bounds) do
+        for _, win in ipairs(chrome:allWindows()) do
+            local f = win:frame()
+            if near(f.x, b[1]) and near(f.y, b[2]) and near(f.x + f.w, b[3]) and near(f.y + f.h, b[4]) then
+                return win
+            end
+        end
+    end
+    return nil
+end
+
+local function chromeWindowIds()
+    local ids = {}
+    local chrome = hs.application.get("Google Chrome")
+    for _, win in ipairs(chrome and chrome:allWindows() or {}) do
+        ids[win:id()] = true
+    end
+    return ids
+end
+
+-- Pick the new window out of Chrome's list once it appears, then move it into place.
+local function openWindow(app)
+    local state = webAppState[app.name]
+    local before = chromeWindowIds()
+    hs.task.new("/usr/bin/open", nil,
+        { "-na", "Google Chrome", "--args", "--app=" .. app.url }):start()
+    local tries = 0
+    if state.poll then state.poll:stop() end
+    state.poll = hs.timer.doEvery(0.1, function()
+        tries = tries + 1
+        local chrome = hs.application.get("Google Chrome")
+        for _, win in ipairs(chrome and chrome:allWindows() or {}) do
+            if not before[win:id()] and win:isStandard() then
+                state.poll:stop()
+                local frame = savedFrame(app)
+                if frame then win:setFrame(frame, 0) end
+                trackWindow(app, win)
+                win:focus()
+                return
+            end
+        end
+        if tries >= 100 then state.poll:stop() end
+    end)
+end
+
+local function showWebApp(app)
+    local win = trackedWindow(app)
+    if not win then
+        win = findOpenWindow(app)
+        if win then trackWindow(app, win) end
+    end
+    if win then
+        win:focus()
+    else
+        openWindow(app)
+    end
+end
+
+for _, entry in ipairs(webApps) do
+    local app = { mods = entry[1], key = entry[2], name = entry[3], url = entry[4] }
+    webAppState[app.name] = {}
+    local open = trackedWindow(app)
+    if open then trackWindow(app, open) end
+    hs.hotkey.bind(app.mods, app.key, function() showWebApp(app) end)
+end
+
 hs.alert.show("Config loaded")
