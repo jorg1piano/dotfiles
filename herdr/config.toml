@@ -335,6 +335,17 @@ command = "$HOME/.config/herdr/scripts/ragnarok/worktree-new.sh"
 width = "70%"
 height = "40%"
 
+# prefix+alt+shift+f (fork): the same space, but the new branch starts at the
+# commit of the checkout the chord was pressed in and carries its uncommitted
+# work (staged, unstaged and untracked) along. The source checkout is untouched.
+[[keys.command]]
+key = "prefix+alt+shift+f"
+type = "popup"
+description = "Ragnarok: fork this worktree into a new branch and worktree space, uncommitted changes included."
+command = "$HOME/.config/herdr/scripts/ragnarok/worktree-new.sh --fork"
+width = "70%"
+height = "40%"
+
 [[keys.command]]
 key = "prefix+alt+shift+d"
 type = "popup"
